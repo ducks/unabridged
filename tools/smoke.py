@@ -26,7 +26,7 @@ def ui():
 
 def tap(label):
     items = ui()
-    bounds = next((b for t, b in items if t.startswith(label)), None)
+    bounds = next((b for t, b in items if t == label or (label == "Morning" and t.startswith(label))), None)
     assert bounds, items
     x, y, right, bottom = map(int, re.findall(r"\d+", bounds))
     shell("input", "tap", (x + right) // 2, (y + bottom) // 2)
@@ -40,14 +40,17 @@ if __name__ == "__main__":
     adb("push", "app/src/test/resources/both.m4b", "/sdcard/Download/Morning.m4b")
     shell("am", "broadcast", "-a", "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
           "-d", "file:///sdcard/Download/Morning.m4b")
-    if not any(t in ("Recent","Downloads") for t, _ in ui()):
+    if any(t=="Select again" for t,_ in ui()):
+        tap("Select again")
+    elif not any(t in ("Recent","Import") for t, _ in ui()):
         start()
         time.sleep(2)
         tap("Import from Files")
-    if not any(t.startswith("Morning") for t, _ in ui()):
-        shell("input", "tap", 55, 93)
-        tap("Downloads")
-    tap("Morning")
+    if not any(t=="Import" for t,_ in ui()):
+        if not any(t.startswith("Morning") for t, _ in ui()):
+            shell("input", "tap", 55, 93)
+            tap("Downloads")
+        tap("Morning")
     tap("Import")
     time.sleep(2)
     tap("Open")
