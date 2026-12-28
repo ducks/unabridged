@@ -7,3 +7,5 @@ build/
 local.properties
 *.jks
 *.keystore
+.offline
+__pycache__/
