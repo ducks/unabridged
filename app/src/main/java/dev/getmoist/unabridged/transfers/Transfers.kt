@@ -1,0 +1,269 @@
+package dev.getmoist.unabridged.transfers
+
+import android.app.job.*
+import android.content.*
+import android.net.*
+import android.provider.OpenableColumns
+import android.util.Log
+import dev.getmoist.unabridged.library.*
+import dev.getmoist.unabridged.library.State.*
+import dev.getmoist.unabridged.sources.*
+import kotlinx.coroutines.*
+import okhttp3.OkHttpClient
+import java.io.*
+import java.nio.file.*
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.random.Random
+
+val active=setOf(Queued,Resolving,Transferring,Verifying,Waiting)
+class Gate {
+    private val locks=ConcurrentHashMap<String,Any>()
+    fun run(id:String,work:()->Unit)=synchronized(locks.getOrPut(id){Any()}){ work() }
+    fun valid(a:Attempt,token:String)=a.generation==token && a.state in active
+}
+class Transfers(private val app:App){
+    private val dao=app.dao
+    private val scheduler=app.getSystemService(JobScheduler::class.java)
+    private val gate=Gate()
+    private val resolver=app.contentResolver
+    private fun Source.file(suffix:String="")=File(app.folder(edition),id+suffix)
+    private fun Source.length()=if(complete) bytes else file(".partial").length()
+    private fun Source.reference()=file(".ref")
+    private fun name(uri:Uri)=runCatching {
+        resolver.query(uri,arrayOf(OpenableColumns.DISPLAY_NAME),null,null,null)?.use {
+            if(it.moveToFirst()) it.getString(0) else null
+        }
+    }.getOrNull()?.take(256)?:"Audiobook"
+
+    @Synchronized fun add(uris:List<Uri>,url:String?,wifi:Boolean,replace:String?=null):String {
+        val previous=replace?.let(dao::get)
+        val id=replace?:uuid()
+        val book=previous?.book?:Book(uuid(),uris.firstOrNull()?.let(::name)?.substringBeforeLast('.')?:"Audio link")
+        val edition=previous?.edition?:Edition(id,book.id,url!=null)
+        val refs=url?.let(::listOf)?:uris.distinct().map {
+            require(it.scheme=="content")
+            runCatching { resolver.takePersistableUriPermission(it,Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+            it.toString()
+        }
+        require(refs.isNotEmpty())
+        val missing=previous?.sources?.filterNot { it.complete }?.sortedBy { it.ordinal }
+        require(missing==null || missing.size==refs.size)
+        require(previous==null || previous.attempt.state !in active+Ready)
+        val sources=refs.mapIndexed { i,ref ->
+            val old=missing?.get(i)
+            val source=(old?:Source(uuid(),id,i,"Audio")).copy(name=if(url==null) name(Uri.parse(ref)) else "Audio link")
+            source.reference().writeText(ref)
+            // A new resource can reuse the same opaque ETag.
+            if(old!=null) source.file(".partial").delete()
+            source.copy(tag=null,size=null,bytes=0)
+        }
+        val attempt=Attempt(id,previous?.attempt?.job?:Random.nextInt(1,Int.MAX_VALUE),unmetered=wifi)
+        app.db.runInTransaction {
+            if(previous==null){ dao.save(book); dao.insert(edition) }
+            sources.forEach(dao::save)
+            dao.save(attempt)
+        }
+        schedule(attempt,edition.remote)
+        return id
+    }
+
+    private fun schedule(a:Attempt,remote:Boolean) {
+        if(!remote){ app.scope.launch { execute(a,null){} }; return }
+        val ok=runCatching {
+            val job=JobInfo.Builder(a.job,ComponentName(app,DownloadJob::class.java))
+                .setRequiredNetworkType(if(a.unmetered) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
+                .setUserInitiated(true).build()
+            scheduler.schedule(job)==JobScheduler.RESULT_SUCCESS
+        }.getOrDefault(false)
+        dao.save(a.copy(state=if(ok) Waiting else Paused,message=when {
+            !ok -> "Scheduling failed • resume with app open"
+            a.unmetered -> "Waiting for an unmetered connection"
+            else -> "Waiting for network"
+        }))
+    }
+    @Synchronized fun resume(id:String,any:Boolean=false){
+        val row=dao.get(id)
+        val a=row.attempt
+        if(a.state==Ready || (a.state in active && !(a.state==Waiting && any))) return
+        if(a.retryAt>System.currentTimeMillis()) return
+        val next=a.copy(generation=uuid(),state=Queued,retries=0,unmetered=a.unmetered && !any,message="")
+        dao.save(next)
+        schedule(next,row.edition.remote)
+    }
+    @Synchronized fun stop(id:String,state:State){
+        val row=dao.get(id)
+        if(row.attempt.state==Ready && state!=Removed) return
+        val a=row.attempt.copy(state=state,generation=uuid(),message="")
+        dao.save(a)
+        scheduler.cancel(a.job)
+        if(state==Canceled || state==Removed) app.scope.launch {
+            gate.run(id){ synchronized(this@Transfers){
+                if(dao.attempt(id).generation==a.generation){
+                    row.sources.forEach { s ->
+                        s.file(".partial").delete()
+                        s.file(".work").deleteRecursively()
+                        if(state==Removed){ s.file().deleteRecursively(); dao.save(s.copy(complete=false,bytes=0)) }
+                        s.reference().delete()
+                    }
+                    dao.save(a.copy(bytes=dao.get(id).sources.sumOf { it.length() }))
+                }
+            } }
+        }
+    }
+    @Synchronized fun stopped(job:Int,network:Boolean){
+        val a=dao.byJob(job)?:return
+        if(a.state in active) dao.save(a.copy(state=if(network) Waiting else Paused,
+            generation=uuid(),message=if(network) "Waiting for network" else "Stopped • resume"))
+    }
+    @Synchronized fun reconcile(){
+        dao.all().forEach { row ->
+            val a=row.attempt
+            val missing=row.sources.filter { s -> s.complete && row.parts.any { it.source==s.id && !app.audio(it).isFile } }
+            missing.forEach { dao.save(it.copy(complete=false,bytes=0)) }
+            val current=dao.get(a.edition).sources
+            val bytes=current.sumOf { it.length() }
+            when {
+                missing.isNotEmpty() -> dao.save(a.copy(state=Attention,bytes=bytes,message="Missing media • select again"))
+                a.state in active && current.all { it.complete } -> dao.save(a.copy(state=Ready,bytes=bytes))
+                a.state in active && current.any { !it.complete && it.file().isDirectory } ->
+                    app.scope.launch { execute(a,null){} }
+                a.state in active && scheduler.getPendingJob(a.job)==null ->
+                    dao.save(a.copy(state=Paused,bytes=bytes,message="Interrupted • resume"))
+                a.state in active -> dao.save(a.copy(bytes=bytes,state=Waiting))
+            }
+        }
+    }
+
+    suspend fun execute(a:Attempt,network:Network?,notify:(Attempt)->Unit){
+        val context=currentCoroutineContext()
+        val id=a.edition
+        fun check(){
+            context.ensureActive()
+            if(!gate.valid(dao.attempt(id),a.generation)) throw CancellationException()
+        }
+        fun update(state:State,message:String?=null,retry:Long?=null)=synchronized(this){
+            check()
+            val row=dao.get(id)
+            val old=row.attempt
+            val bytes=row.sources.sumOf { it.length() }
+            val total=if(row.sources.all { it.size!=null }) row.sources.sumOf { it.size!! } else null
+            val next=old.copy(state=state,bytes=bytes,total=total,updated=System.currentTimeMillis(),
+                retries=old.retries+if(retry==null) 0 else 1,message=message?:old.message,
+                retryAt=retry?:0)
+            dao.save(next)
+            notify(next)
+        }
+        val fetch=Fetch(OkHttpClient.Builder().retryOnConnectionFailure(false).followSslRedirects(false).apply {
+            if(network!=null) { socketFactory(network.socketFactory); dns(object:okhttp3.Dns { override fun lookup(hostname:String)=network.getAllByName(hostname).toList() }) }
+        }.build())
+        while(context.isActive){
+            var wait=0L
+            gate.run(id){
+                try {
+                    check()
+                    update(Resolving,"")
+                    val row=dao.get(id)
+                    for(original in row.sources.sortedBy { it.ordinal }.filterNot { it.complete }){
+                        var s=original
+                        val file=s.file(".partial")
+                        var tick=0L
+                        var lastCheck=0L
+                        val guard={
+                            val now=System.nanoTime()
+                            if(now-lastCheck>100_000_000){ check(); lastCheck=now }
+                            context.ensureActive()
+                        }
+                        val progress={ _:Long ->
+                            if(System.nanoTime()-tick>800_000_000){ update(Transferring); tick=System.nanoTime() }
+                        }
+                        if(!s.file().exists()){
+                            val ref=s.reference().readText()
+                            update(Transferring)
+                            if(row.edition.remote){
+                                fetch.download(ref,file,Representation(s.tag,s.size),{ rep,reason ->
+                                    s=s.copy(tag=rep.tag,size=rep.size)
+                                    dao.save(s)
+                                    update(Transferring,reason)
+                                },guard,progress)
+                            } else {
+                                val uri=Uri.parse(ref)
+                                resolver.openAssetFileDescriptor(uri,"r")?.use { fd ->
+                                    val length=fd.length.takeIf { it>=0 }
+                                    fd.createInputStream().use { stream(it,file,false,length,guard,progress) }
+                                }?:throw FileNotFoundException()
+                            }
+                        }
+                        update(Verifying)
+                        publish(row,s,::check)
+                    }
+                    update(Ready)
+                } catch(e:CancellationException){ throw e }
+                catch(e:Exception){
+                    val failure=when {
+                        e is Failure -> e
+                        e is FileNotFoundException || e is SecurityException -> Failure("Permission or file lost • select again")
+                        e.message?.contains("ENOSPC")==true -> Failure("Storage full • free space")
+                        dao.attempt(id).state==Verifying -> Failure("Invalid audio or archive • select again")
+                        e is IOException && dao.get(id).edition.remote -> Failure("Network stalled",true)
+                        else -> Failure("Cannot read • check file")
+                    }
+                    val count=dao.attempt(id).retries
+                    wait=maxOf(failure.waitMs,Random.nextLong(1000,2000) shl count.coerceAtMost(4))
+                    val retry=failure.transient && count<4 && wait<=60000
+                    val until=System.currentTimeMillis()+wait
+                    if(retry) update(Waiting,"${failure.reason} • retry in ${wait/1000}s",until)
+                    else {
+                        update(Attention,failure.reason+if(failure.waitMs>0) " • retry after ${java.util.Date(until)}" else "",
+                            if(failure.waitMs>0) until else null)
+                        wait=0
+                    }
+                    Log.i("Unabridged","${failure.reason}, retries=$count")
+                }
+            }
+            if(wait==0L) return
+            delay(wait)
+        }
+    }
+
+    private fun publish(row:Shelf,s:Source,check:()->Unit){
+        val file=s.file(".partial")
+        val dir=s.file()
+        val work=s.file(".work")
+        if(!dir.exists()){
+            work.deleteRecursively()
+            require(work.mkdir())
+            val zip=file.inputStream().use { it.read()==80 && it.read()==75 }
+            val names=if(zip) unpack(file,work,check) else {
+                Files.createLink(File(work,"0").toPath(),file.toPath())
+                listOf(s.name)
+            }
+            File(work,"names").writeText(org.json.JSONArray(names).toString())
+        }
+        val pending=if(dir.exists()) dir else work
+        val names=org.json.JSONArray(File(pending,"names").readText())
+        val cover=File(app.folder(s.edition),"cover")
+        val parts=(0 until names.length()).map { i ->
+            check()
+            val track=File(pending,i.toString())
+            val info=probe(track,cover)
+            val part=Part("${s.id}-$i",s.edition,s.id,s.ordinal*10000+i,names.getString(i),info.duration)
+            Triple(part,info,readChapters(track,part))
+        }
+        synchronized(this){
+            check()
+            if(pending==work) Files.move(work.toPath(),dir.toPath(),StandardCopyOption.ATOMIC_MOVE)
+            val bytes=file.length()
+            app.db.runInTransaction {
+                row.parts.filter { it.source==s.id }.forEach { dao.clear(it.id) }
+                dao.clearParts(s.id)
+                parts.forEach { (part,_,chapters) -> dao.save(part); chapters.forEach(dao::save) }
+                val info=parts.first().second
+                if(s.ordinal==0) dao.save(row.book.copy(title=info.title?:row.book.title,
+                    author=info.author.orEmpty(),narrator=info.narrator.orEmpty()))
+                dao.save(s.copy(complete=true,bytes=bytes,size=bytes))
+            }
+            file.delete()
+            s.reference().delete()
+        }
+    }
+}
