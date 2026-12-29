@@ -66,3 +66,18 @@ with a call. Test the Android active apps Stop action separately. Reboot offline
 seek near the end, change books and return. Confirm independent speed, position
 and bookmarks, then remove the private copy and inspect the original in Files.
 Record OS, stage, bytes and retries. Avoid sharing real URLs or library contents.
+
+## Experimental Libro.fm sign-in
+
+The login build passed 29 JVM tests, including five using a local MockWebServer
+for password submission, session restoration, the first-page access check,
+sign-out, refusal, redirect handling, malformed responses and expiry.
+Run `make test`. On the API 34 emulator the instrumentation test passed with
+a synthetic token. It checks encrypted storage, reopening, distinct IVs,
+tamper detection and deletion. Run `./gradlew :app:connectedDebugAndroidTest`
+on a disposable emulator. The tests send no credentials to Libro.fm.
+
+Live check still untested. Under Add choose Sign in to Libro.fm and submit on
+the device. If accepted, use Check library access, restart, and repeat the
+check before signing out. Confirm local audio remains playable. Record only the
+status or HTTP code. Do not share credentials or the session file.

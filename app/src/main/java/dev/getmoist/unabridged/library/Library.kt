@@ -171,8 +171,17 @@ class App : Application() {
     fun folder(id: String) = File(noBackupFilesDir, id).apply { mkdirs() }
 
     fun audio(part: Part) =
-        File(folder(part.edition), part.source + "/" + part.id.substringAfterLast("-"))
+        File(
+            File(noBackupFilesDir, part.edition),
+            part.source + "/" + part.id.substringAfterLast("-"),
+        )
 
+    internal val libro by lazy {
+        dev.getmoist.unabridged.sources.LibroAccount(
+            scope,
+            dev.getmoist.unabridged.sources.LibroVault(noBackupFilesDir),
+        )
+    }
     val transfers by lazy { Transfers(this) }
 
     override fun onCreate() {

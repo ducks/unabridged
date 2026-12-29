@@ -21,7 +21,7 @@ def ui():
     time.sleep(.7)
     shell("uiautomator", "dump", "/sdcard/ua.xml")
     root = ET.fromstring(adb("exec-out", "cat", "/sdcard/ua.xml"))
-    return [(i.get("text"), i.get("bounds")) for i in root.iter("node") if i.get("text")]
+    return [(i.get("text") or i.get("content-desc"), i.get("bounds")) for i in root.iter("node") if i.get("text") or i.get("content-desc")]
 
 
 def tap(label):
@@ -42,10 +42,13 @@ if __name__ == "__main__":
           "-d", "file:///sdcard/Download/Morning.m4b")
     if any(t=="Select again" for t,_ in ui()):
         tap("Select again")
+        tap("Choose files")
     elif not any(t in ("Recent","Import") for t, _ in ui()):
         start()
         time.sleep(2)
-        tap("Import from Files")
+        if not any(t == "Choose files" for t, _ in ui()):
+            tap("Add book")
+        tap("Choose files")
     if not any(t=="Import" for t,_ in ui()):
         if not any(t.startswith("Morning") for t, _ in ui()):
             shell("input", "tap", 55, 93)
@@ -53,7 +56,7 @@ if __name__ == "__main__":
         tap("Morning")
     tap("Import")
     time.sleep(2)
-    tap("Open")
+    tap("MORNING WALK")
     print(ui(), flush=True)
     tap("Play")
     time.sleep(3)
