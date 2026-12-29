@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-}" in verify|record) ;; *) echo "Usage: $0 verify|record" >&2; exit 2 ;; esac
+[[ ${ANDROID_SERIAL:-} == emulator-* ]] || { echo "Set ANDROID_SERIAL to a disposable emulator" >&2; exit 2; }
+[[ $(adb shell getprop ro.build.id) == UE1A.230829.036.A1 ]]
+[[ $(adb shell wm size | tail -1) == *780x1960 ]]
+[[ $(adb shell wm density | tail -1) == *320 ]]
+pkg=dev.getmoist.unabridged
+out=app/build/review
+reference=docs/screenshots/m2
+# Public checkouts use separate baselines so they cannot replace the native font captures.
+if [[ ! -f app/src/main/res/font/vault_alarm_regular.otf ]]; then
+    reference=app/src/androidTest/goldens/system
+fi
+mkdir -p "$out"
+./gradlew --offline :app:assembleDebug :app:assembleDebugAndroidTest
+adb install -r app/build/outputs/apk/debug/app-debug.apk
+adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+adb shell am instrument -w "$pkg.test/androidx.test.runner.AndroidJUnitRunner" | tee "$out/tests.log"
+grep -q '^OK (' "$out/tests.log"
+for image in {library,player,downloads}-{day,night}.png; do
+    adb exec-out run-as "$pkg" cat "cache/review/$image" > "$out/$image"
+    test -s "$out/$image"
+done
+if [[ $1 == record ]]; then
+    mkdir -p "$reference"
+    cp "$out"/{library,player,downloads}-{day,night}.png "$reference/"
+else
+    for image in {library,player,downloads}-{day,night}.png; do
+        cmp "$out/$image" "$reference/$image"
+    done
+fi

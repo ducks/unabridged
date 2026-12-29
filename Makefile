@@ -15,3 +15,9 @@ logs:
 	adb logcat -s Unabridged:I
 release:
 	./gradlew :app:assembleRelease
+
+.PHONY: screenshots record-screenshots
+screenshots:
+	tools/screenshots verify
+record-screenshots:
+	tools/screenshots record

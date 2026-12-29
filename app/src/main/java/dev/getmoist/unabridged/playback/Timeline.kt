@@ -18,3 +18,42 @@ fun List<Part>.locate(time: Long): Point {
     }
     return Point(0, 0)
 }
+
+// Keep track-local seek targets separate from the book-wide times shown to the listener.
+internal data class Section(
+    val key: String,
+    val title: String,
+    val point: Point,
+    val start: Long,
+    val duration: Long,
+)
+
+internal fun List<Part>.contents(chapters: List<Chapter>): List<Section> {
+    val byPart = chapters.groupBy { it.part }
+    val result = mutableListOf<Section>()
+    var offset = 0L
+    forEachIndexed { index, part ->
+        val embedded = byPart[part.id].orEmpty().sortedBy { it.ms }
+        val first = embedded.firstOrNull()?.ms ?: part.duration
+        if (size > 1 && first > 0) {
+            result += Section("track-${part.id}", part.name, Point(index, 0), offset, first)
+        }
+        embedded.forEachIndexed { n, chapter ->
+            val end = embedded.getOrNull(n + 1)?.ms ?: part.duration
+            result +=
+                Section(
+                    "chapter-${chapter.id}",
+                    chapter.title,
+                    Point(index, chapter.ms),
+                    offset + chapter.ms,
+                    end - chapter.ms,
+                )
+        }
+        offset += part.duration
+    }
+    return result
+}
+
+internal fun List<Section>.currentSection(point: Point) = indexOfLast {
+    it.point.index == point.index && it.point.ms <= point.ms
+}

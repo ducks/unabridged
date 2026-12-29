@@ -9,3 +9,4 @@ local.properties
 *.keystore
 .offline
 __pycache__/
+/app/src/main/res/font/*.otf

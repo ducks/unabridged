@@ -19,6 +19,32 @@ fun Attempt.withSavedBytes(lengths: List<Long>) =
 
 val active = setOf(Queued, Resolving, Transferring, Verifying, Waiting)
 
+// Decisions use the attempt that was actually shown to the listener.
+internal fun Attempt.canResume(
+    shown: Attempt,
+    actual: Long,
+    remote: Boolean,
+    mobile: Boolean,
+    now: Long,
+): Boolean {
+    if (
+        edition != shown.edition ||
+            generation != shown.generation ||
+            state != shown.state ||
+            retryAt > now
+    )
+        return false
+    if (!mobile) return state == State.Paused || state == State.Attention
+    return remote &&
+        state == Waiting &&
+        retryAt == 0L &&
+        unmetered &&
+        shown.unmetered &&
+        total == shown.total &&
+        actual == bytes &&
+        actual == shown.bytes
+}
+
 class Gate {
     private val locks = ConcurrentHashMap<String, Any>()
 
@@ -47,6 +73,62 @@ class Transfers(private val app: App) {
             }
             .getOrNull()
             ?.take(256) ?: "Audiobook"
+
+    fun scheduled(a: Attempt) = scheduler.getPendingJob(a.job) != null
+
+    // Bind consent to the observed attempt and disk length, even across repeated UI taps.
+    @Synchronized
+    fun resumeChecked(shown: Attempt, mobile: Boolean): Boolean {
+        val row = dao.get(shown.edition)
+        val current = row.attempt
+        val actual = row.sources.sumOf { it.length() }
+        if (
+            !current.canResume(
+                shown,
+                actual,
+                row.edition.remote,
+                mobile,
+                System.currentTimeMillis(),
+            )
+        ) {
+            if (
+                current.state == Waiting &&
+                    current.generation == shown.generation &&
+                    actual != current.bytes
+            )
+                dao.save(current.copy(bytes = actual))
+            return false
+        }
+        resume(current.edition, mobile)
+        return true
+    }
+
+    private fun stamp(uri: Uri): String {
+        val metadata =
+            runCatching {
+                    resolver
+                        .query(
+                            uri,
+                            arrayOf(
+                                OpenableColumns.SIZE,
+                                android.provider.DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+                            ),
+                            null,
+                            null,
+                            null,
+                        )
+                        ?.use {
+                            if (it.moveToFirst()) it.getLong(0).toString() + ":" + it.getLong(1)
+                            else ""
+                        }
+                }
+                .getOrNull()
+        return android.util.Base64.encodeToString(
+            java.security.MessageDigest.getInstance("SHA-256")
+                .digest("$uri|$metadata".toByteArray()),
+            android.util.Base64.NO_WRAP,
+        )
+    }
 
     @Synchronized
     fun add(uris: List<Uri>, url: String?, wifi: Boolean, replace: String? = null): String {
@@ -85,6 +167,23 @@ class Transfers(private val app: App) {
                 ?.let {
                     return it.edition.id
                 }
+        val stamps = if (url == null) uris.distinct().map(::stamp) else emptyList()
+        if (previous == null && stamps.isNotEmpty()) {
+            dao.all()
+                .firstOrNull { row ->
+                    !row.edition.remote &&
+                        row.attempt.state == Ready &&
+                        row.parts.isNotEmpty() &&
+                        row.parts.all { app.audio(it).length() > 0L } &&
+                        row.sources
+                            .sortedBy { it.ordinal }
+                            .map { runCatching { it.file(".origin").readText() }.getOrNull() } ==
+                            stamps
+                }
+                ?.let {
+                    return it.edition.id
+                }
+        }
         val missing = previous?.sources?.filterNot { it.complete }?.sortedBy { it.ordinal }
         require(missing == null || missing.size == refs.size)
         require(previous == null || previous.attempt.state !in active + Ready)
@@ -96,11 +195,18 @@ class Transfers(private val app: App) {
                         name = if (url == null) name(Uri.parse(ref)) else "Audio link"
                     )
                 source.reference().writeText(ref)
+                if (url == null) source.file(".origin").writeText(stamps[i])
                 // A new resource can reuse the same opaque ETag.
                 if (old != null) source.file(".partial").delete()
                 source.copy(tag = null, size = null, bytes = 0)
             }
-        val attempt = Attempt(id, nextJob(), unmetered = wifi)
+        val attempt =
+            Attempt(
+                id,
+                nextJob(),
+                bytes = previous?.sources?.filter { it.complete }?.sumOf { it.bytes } ?: 0,
+                unmetered = wifi,
+            )
         app.db.runInTransaction {
             if (previous == null) {
                 dao.save(book)
@@ -229,7 +335,8 @@ class Transfers(private val app: App) {
                 }
             val missing =
                 row.sources.filter { s ->
-                    s.complete && row.parts.any { it.source == s.id && !app.audio(it).isFile }
+                    s.complete &&
+                        row.parts.any { it.source == s.id && app.audio(it).length() == 0L }
                 }
             missing.forEach {
                 it.file().renameTo(it.file(".damaged"))
@@ -364,6 +471,7 @@ class Transfers(private val app: App) {
                                 val uri = Uri.parse(ref)
                                 resolver.openAssetFileDescriptor(uri, "r")?.use { fd ->
                                     val length = fd.length.takeIf { it >= 0 }
+                                    dao.save(s.copy(size = length))
                                     fd.createInputStream().use {
                                         stream(it, file, false, length, guard, progress)
                                     }

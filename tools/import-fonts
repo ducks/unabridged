@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+collection=${1:-../fonts}
+out=app/src/main/res/font
+mkdir -p "$out"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+unzip -p "$collection/VaultAlarm.zip" 'Vault Alarm/VaultAlarm-Regular.otf' > "$tmp/vault_alarm_regular.otf"
+for weight in Regular Bold; do
+    cp "$collection"/atkinson/*/"Print Fonts/Atkinson-Hyperlegible-$weight-102.otf" "$tmp/atkinson_${weight,,}.otf"
+done
+cp "$collection/berkeley-mono/OTF/BerkeleyMono-Regular.otf" "$tmp/berkeley_mono_regular.otf"
+for font in "$tmp"/*.otf; do test "$(head -c4 "$font")" = OTTO; done
+cp "$tmp"/*.otf "$out/"
